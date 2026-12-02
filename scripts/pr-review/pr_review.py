@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 from pathlib import Path
 
 INITIAL_ACTIONS = {"opened", "reopened", "ready_for_review"}
@@ -23,6 +24,20 @@ def get_review_request(event_name, event):
             return issue["number"], "manual"
     return None
 
+
+def list_pr_files(repository, pr_number):
+    endpoint = f"repos/{repository}/pulls/{pr_number}/files?per_page=100"
+    result = subprocess.run(
+        ["gh", "api", endpoint, "--paginate", "--slurp"],
+        capture_output=True,
+        text=True,
+        check=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    pages = json.loads(result.stdout)
+    return [file for page in pages for file in page]
+
 def main():
     event_name = os.environ["GITHUB_EVENT_NAME"]
     event_path = os.environ["GITHUB_EVENT_PATH"]
@@ -32,6 +47,13 @@ def main():
     if request is None:
         return
     pr_number, trigger = request
+    print(f"PR #{pr_number} review requested via {trigger} trigger.")
+
+    repository = os.environ["GITHUB_REPOSITORY"]
+    files = list_pr_files(repository, pr_number)
+
+    for file in files:
+        print(f"File: {file['filename']}, Status: {file['status']}, Changes: {file['changes']}")
 
 if __name__ == "__main__":
     main()
