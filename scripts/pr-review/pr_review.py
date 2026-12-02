@@ -260,6 +260,28 @@ def render_review(review, patch_count, file_count):
     lines.extend(["", "---", "To update the review, use `/pr-agent review`."])
     return "\n".join(lines)
 
+def publish_review(repository, pr_number, existing_comment, body):
+    if existing_comment is None:
+        method = "POST"
+        endpoint = f"repos/{repository}/issues/{pr_number}/comments"
+    else:
+        if existing_comment["body"] == body:
+            return existing_comment
+
+        method = "PATCH"
+        endpoint = f"repos/{repository}/issues/comments/{existing_comment['id']}"
+
+    result = subprocess.run(
+        ["gh", "api", "--method", method, endpoint, "--input", "-"],
+        input=json.dumps({"body": body}),
+        capture_output=True,
+        encoding="utf-8",
+        check=True,
+        timeout=60,
+    )
+
+    return json.loads(result.stdout)
+
 def main():
     event_name = os.environ["GITHUB_EVENT_NAME"]
     event_path = Path(os.environ["GITHUB_EVENT_PATH"])
@@ -291,12 +313,22 @@ def main():
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
         raise SystemExit(f"Error generating review: {e}") from None
 
-    if existing_comment is None:
-        print("Preview: would create a review comment.")
-    else:
-        print(f"Preview: would update comment #{existing_comment['id']}.")
+    body = render_review(review, len(patches), len(files))
+    action = "create" if existing_comment is None else "update"
 
-    print(render_review(review, len(patches), len(files)))
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        print(f"Preview: would {action} a review comment.")
+        print(body)
+        return
+
+    try:
+        comment = publish_review(repository, pr_number, existing_comment, body)
+    except subprocess.CalledProcessError as exc:
+        raise SystemExit(
+            f"Failed to {action} the review comment (gh exit code {exc.returncode})."
+        ) from None
+
+    print(f"Review comment: {comment['html_url']}")
     
 
 if __name__ == "__main__":
