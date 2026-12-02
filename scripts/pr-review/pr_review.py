@@ -11,6 +11,9 @@ INITIAL_ACTIONS = {"opened", "reopened", "ready_for_review"}
 TRUSTED_AUTHORS = {"OWNER", "MEMBER", "COLLABORATOR"}
 PATCH_BUDGET_BYTES = 42_000  # 42 KB
 REVIEW_MARKER = "<!-- ai-agents-pr-review -->"
+PENDING_REVIEW_MARKER = "<!-- ai-agents-pr-review-pending -->"
+ANALYZING_NOTICE = "> 🔄 Analyzing this pull request…"
+FAILED_NOTICE = "> ⚠️ Review generation failed. Run `/pr-agent review` to retry."
 REVIEW_BOT_LOGIN = "github-actions[bot]"
 
 def get_review_request(event_name, event):
@@ -195,7 +198,9 @@ def find_review_comment(repository, pr_number):
             author = comment.get("user") or {}
             body = comment.get("body") or ""
 
-            if author.get("login") == REVIEW_BOT_LOGIN and body.startswith(REVIEW_MARKER):
+            if author.get("login") == REVIEW_BOT_LOGIN and body.startswith(
+                (REVIEW_MARKER, PENDING_REVIEW_MARKER)
+            ):
                 return comment
 
     return None
@@ -282,6 +287,22 @@ def publish_review(repository, pr_number, existing_comment, body):
 
     return json.loads(result.stdout)
 
+def render_review_status(existing_comment, notice):
+    if existing_comment is None:
+        return f"{PENDING_REVIEW_MARKER}\n\n{notice}"
+
+    marker, _, content = existing_comment["body"].partition("\n")
+    content = content.lstrip("\n")
+
+    for previous_notice in (ANALYZING_NOTICE, FAILED_NOTICE):
+        content = content.removeprefix(previous_notice).lstrip("\n")
+
+    status_body = f"{marker}\n\n{notice}"
+    if content:
+        status_body += f"\n\n{content}"
+
+    return status_body
+
 def main():
     event_name = os.environ["GITHUB_EVENT_NAME"]
     event_path = Path(os.environ["GITHUB_EVENT_PATH"])
@@ -290,13 +311,20 @@ def main():
     request = get_review_request(event_name, event)
     if request is None:
         return
+
     pr_number, trigger = request
+    repository = os.environ["GITHUB_REPOSITORY"]
+    is_actions = os.environ.get("GITHUB_ACTIONS") == "true"
+
     print(f"PR #{pr_number} review requested via {trigger} trigger.")
 
-    repository = os.environ["GITHUB_REPOSITORY"]
     existing_comment = find_review_comment(repository, pr_number)
 
-    if trigger == "automatic" and existing_comment is not None:
+    if (
+        trigger == "automatic"
+        and existing_comment is not None
+        and existing_comment["body"].startswith(REVIEW_MARKER)
+    ):
         print("A review already exists. Skipping automatic review.")
         return
 
@@ -307,29 +335,38 @@ def main():
         print("No text patches are available for review.")
         return
 
+    status_comment = existing_comment
+
+    if is_actions:
+        status_body = render_review_status(existing_comment, ANALYZING_NOTICE)
+        status_comment = publish_review(
+            repository, pr_number, existing_comment, status_body
+        )
+        print(f"Review status: {status_comment['html_url']}")
+
     try:
         prompt = build_review_prompt(patches)
         review = run_review(prompt, patches)
-    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as e:
-        raise SystemExit(f"Error generating review: {e}") from None
+        body = render_review(review, len(patches), len(files))
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        if is_actions:
+            failure_body = render_review_status(existing_comment, FAILED_NOTICE)
+            try:
+                publish_review(repository, pr_number, status_comment, failure_body)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                print("Could not update the review status.", file=sys.stderr)
 
-    body = render_review(review, len(patches), len(files))
-    action = "create" if existing_comment is None else "update"
+        raise SystemExit(f"Error generating review: {exc}") from None
 
-    if os.environ.get("GITHUB_ACTIONS") != "true":
+    if not is_actions:
+        action = "create" if existing_comment is None else "update"
         print(f"Preview: would {action} a review comment.")
         print(body)
         return
 
-    try:
-        comment = publish_review(repository, pr_number, existing_comment, body)
-    except subprocess.CalledProcessError as exc:
-        raise SystemExit(
-            f"Failed to {action} the review comment (gh exit code {exc.returncode})."
-        ) from None
-
+    comment = publish_review(repository, pr_number, status_comment, body)
     print(f"Review comment: {comment['html_url']}")
-    
+
 
 if __name__ == "__main__":
     main()
