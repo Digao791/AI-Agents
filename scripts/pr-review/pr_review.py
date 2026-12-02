@@ -212,10 +212,10 @@ def markdown_text(value):
 
 def render_review(review, patch_count, file_count):
     severity_labels = {
-        "critical": "Critical",
-        "high": "High",
-        "medium": "Medium",
-        "low": "Low",
+        "critical": "🔴 Critical",
+        "high": "🟠 High",
+        "medium": "🟡 Medium",
+        "low": "🔵 Low",
     }
 
     lines = [
@@ -223,15 +223,22 @@ def render_review(review, patch_count, file_count):
         "",
         "## 🧭 Pull Request Review",
         "",
+        "### 📝 Summary",
+        "",
         markdown_text(review["summary"]),
     ]
 
     if review["changes"]:
-        lines.extend(["", "### Changes", ""])
+        lines.extend(["", "### 🔄 Changes", ""])
         lines.extend(f"- {markdown_text(change)}" for change in review["changes"])
 
     if review["findings"]:
-        lines.extend(["", "<details>", "<summary>Points of Attention and Improvements</summary>", ""])
+        lines.extend([
+            "",
+            "<details>",
+            "<summary>🔍 Points of Attention and Improvements</summary>",
+            "",
+        ])
 
         for finding in review["findings"]:
             severity = severity_labels[finding["severity"]]
@@ -243,26 +250,43 @@ def render_review(review, patch_count, file_count):
             lines.extend([
                 f"**{severity} · {title}**",
                 "",
-                f"File: {filename}",
+                f"📄 **File:** {filename}",
                 "",
-                impact,
+                f"⚠️ **Impact:** {impact}",
                 "",
-                f"**Suggestion:** {suggestion}",
+                f"💡 **Suggestion:** {suggestion}",
                 "",
             ])
 
             snippet = finding["snippet"]
             if snippet:
-                longest = max((len(run) for run in re.findall(r"~+", snippet)), default=0)
+                longest = max(
+                    (len(run) for run in re.findall(r"~+", snippet)),
+                    default=0,
+                )
                 fence = "~" * max(3, longest + 1)
-                lines.extend([f"{fence}diff", snippet, fence, ""])
+                lines.extend([
+                    "🧩 **Code excerpt**",
+                    "",
+                    f"{fence}diff",
+                    snippet,
+                    fence,
+                    "",
+                ])
 
         lines.append("</details>")
 
     if patch_count < file_count:
-        lines.extend(["", f"_Patches analyzed: {patch_count}/{file_count} files returned._"])
+        lines.extend([
+            "",
+            f"📊 _Patches analyzed: {patch_count}/{file_count} files returned._",
+        ])
 
-    lines.extend(["", "---", "To update the review, use `/pr-agent review`."])
+    lines.extend([
+        "",
+        "---",
+        "💬 To update the review, use `/pr-agent review`.",
+    ])
     return "\n".join(lines)
 
 def publish_review(repository, pr_number, existing_comment, body):
