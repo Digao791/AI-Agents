@@ -319,7 +319,16 @@ Do not create diagrams for trivial relationships.
 
 Avoid duplicating equivalent diagrams across documents.
 
-### 5.3 Images
+### 5.3 Mermaid Diagram Rules
+
+- Always enclose node labels in double quotes.
+- Always enclose edge labels in double quotes.
+- Preserve valid Mermaid node shape syntax.
+- Treat filesystem paths, API routes, and special characters
+  as quoted text.
+- Validate Mermaid syntax before generating documentation.
+
+### 5.4 Images
 
 Prefer existing screenshots and diagrams.
 
@@ -332,7 +341,7 @@ Never fabricate application screenshots.
 
 Do not replace existing valid images without justification.
 
-### 5.4 GitHub Alerts
+### 5.5 GitHub Alerts
 
 Use GitHub Markdown alerts when appropriate:
 
