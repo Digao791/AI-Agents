@@ -1,0 +1,347 @@
+
+name: Reusable Documentation Agent
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        description: Documentation execution mode
+        type: string
+        default: incremental
+
+      agents-ref:
+        description: AI-Agents source version
+        type: string
+        default: main
+
+    secrets:
+      COPILOT_GITHUB_TOKEN:
+        required: true
+
+      AI_AGENTS_TOKEN:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: documentation-agent-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  documentation:
+    if: github.ref_name == github.event.repository.default_branch
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      DOCUMENTATION_MODE: ${{ inputs.mode }}
+      DOCUMENTATION_BRANCH: automation/documentation
+      BASELINE_TAG: automation/documentation-baseline
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      GH_REPO: ${{ github.repository }}
+
+    steps:
+
+      # ========================================
+      # Repository Setup
+      # ========================================
+
+      - name: Checkout project
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Checkout AI-Agents
+        uses: actions/checkout@v4
+        with:
+          repository: Digao791/AI-Agents
+          ref: ${{ inputs.agents-ref }}
+          token: ${{ secrets.AI_AGENTS_TOKEN || github.token }}
+          path: .ai-agents
+          persist-credentials: false
+
+      - name: Prepare workspace
+        run: |
+          set -euo pipefail
+
+          case "$DOCUMENTATION_MODE" in
+            incremental|full|audit) ;;
+            *)
+              echo "Invalid documentation mode."
+              exit 1
+              ;;
+          esac
+
+          mv .ai-agents "$RUNNER_TEMP/ai-agents"
+
+          mkdir -p "$RUNNER_TEMP/documentation"
+
+          echo "AGENTS_DIR=$RUNNER_TEMP/ai-agents" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          echo "WORK_DIR=$RUNNER_TEMP/documentation" >> "$GITHUB_ENV"
+          echo "PROJECT_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "Repository must be clean."
+            exit 1
+          fi
+
+      # ========================================
+      # Pending Pull Requests
+      # ========================================
+
+      - name: Check pending documentation PR
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          NUMBER=$(gh pr list \
+            --head "$DOCUMENTATION_BRANCH" \
+            --base "$BASE_BRANCH" \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+
+          if [ -n "$NUMBER" ] && [ "$DOCUMENTATION_MODE" != "audit" ]; then
+            echo "Documentation PR #$NUMBER is pending."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ========================================
+      # Runtime Setup
+      # ========================================
+
+      - name: Setup Python
+        if: steps.pending.outputs.skip == 'false'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js
+        if: steps.pending.outputs.skip == 'false'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Copilot CLI
+        if: steps.pending.outputs.skip == 'false'
+        run: |
+          npm install -g @github/copilot
+          copilot --version
+
+      # ========================================
+      # Documentation Baseline
+      # ========================================
+
+      - name: Load documentation baseline
+        if: steps.pending.outputs.skip == 'false'
+        run: |
+          BASELINE=$(git rev-parse \
+            --verify "refs/tags/$BASELINE_TAG" \
+            2>/dev/null || true)
+
+          echo "DOCUMENTATION_BASELINE=$BASELINE" >> "$GITHUB_ENV"
+
+      - name: Analyze repository
+        if: steps.pending.outputs.skip == 'false'
+        run: |
+          python "$AGENTS_DIR/scripts/documentation/analyze_changes.py" \
+            --project-dir "$PROJECT_DIR" \
+            --baseline "$DOCUMENTATION_BASELINE" \
+            --mode "$DOCUMENTATION_MODE" \
+            --output "$WORK_DIR/changes.json"
+
+      # ========================================
+      # Prompt Preparation
+      # ========================================
+
+      - name: Prepare prompt
+        if: steps.pending.outputs.skip == 'false'
+        run: |
+          python "$AGENTS_DIR/scripts/prepare_prompt.py" \
+            --agent documentation \
+            --skill documentation \
+            --task-file "$AGENTS_DIR/prompts/documentation.md" \
+            --context "$WORK_DIR/changes.json" \
+            --output "$WORK_DIR/prepared-prompt.md"
+
+          printf '\nRequested mode: %s\n' \
+            "$DOCUMENTATION_MODE" \
+            >> "$WORK_DIR/prepared-prompt.md"
+
+          if [ "$DOCUMENTATION_MODE" = "audit" ]; then
+            printf '\nRead-only audit. Do not modify files.\n' \
+              >> "$WORK_DIR/prepared-prompt.md"
+          else
+            printf '\nOnly modify README.md and Markdown files under docs/.\n' \
+              >> "$WORK_DIR/prepared-prompt.md"
+          fi
+
+      # ========================================
+      # Agent Execution
+      # ========================================
+
+      - name: Execute Documentation Agent
+        if: steps.pending.outputs.skip == 'false'
+        env:
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROMPT=$(cat "$WORK_DIR/prepared-prompt.md")
+
+          if [ "$DOCUMENTATION_MODE" = "audit" ]; then
+            TOOLS="read"
+          else
+            TOOLS="read, write"
+          fi
+
+          copilot \
+            -p "$PROMPT" \
+            --allow-tool="$TOOLS" \
+            --deny-tool='shell' \
+            --deny-tool='url' \
+            --disable-mcp-server github-mcp-server \
+            --no-ask-user \
+            | tee "$WORK_DIR/agent-report.txt"
+
+      # ========================================
+      # Validation
+      # ========================================
+
+      - name: Validate change scope
+        if: steps.pending.outputs.skip == 'false'
+        run: |
+          python "$AGENTS_DIR/scripts/validate_changes.py" \
+            --project-dir "$PROJECT_DIR" \
+            --baseline "$PROJECT_SHA" \
+            --allow "README.md" \
+            --allow "docs/**/*.md"
+
+          if [ "$DOCUMENTATION_MODE" = "audit" ]; then
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "Audit mode modified files."
+              exit 1
+            fi
+          fi
+
+      - name: Validate documentation
+        if: steps.pending.outputs.skip == 'false'
+        run: |
+          python "$AGENTS_DIR/scripts/documentation/validate_documentation.py" \
+            --project-dir "$PROJECT_DIR" \
+            --baseline "$PROJECT_SHA"
+
+      - name: Detect documentation changes
+        if: steps.pending.outputs.skip == 'false'
+        id: changes
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No documentation changes required."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ========================================
+      # Pull Request Publication
+      # ========================================
+
+      - name: Publish documentation PR
+        if: steps.changes.outputs.changed == 'true' && inputs.mode != 'audit'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          gh auth setup-git
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git switch -c "$DOCUMENTATION_BRANCH"
+
+          git add -A
+
+          git commit -m "docs: update project documentation"
+
+          git push --force-with-lease \
+            origin "$DOCUMENTATION_BRANCH"
+
+          cat > "$WORK_DIR/pr-body.md" <<EOF
+          ## 📝 Documentation Update
+
+          Automated documentation maintenance
+          performed by AI-Agents.
+
+          | Property | Value |
+          |---|---|
+          | Mode | $DOCUMENTATION_MODE |
+          | Commit | $PROJECT_SHA |
+          | Baseline | ${DOCUMENTATION_BASELINE:-None} |
+
+          ## ✅ Validation
+
+          - Documentation scope validated.
+          - Local Markdown references validated.
+
+          ## Review
+
+          Review technical explanations, diagrams,
+          snippets and documentation relevance
+          before merging.
+          EOF
+
+          gh pr create \
+            --base "$BASE_BRANCH" \
+            --head "$DOCUMENTATION_BRANCH" \
+            --title "docs: update project documentation" \
+            --body-file "$WORK_DIR/pr-body.md"
+
+      # ========================================
+      # Baseline Maintenance
+      # ========================================
+
+      - name: Update documentation baseline
+        if: steps.changes.outputs.changed == 'false' && inputs.mode != 'audit'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+
+          git tag -f "$BASELINE_TAG" "$PROJECT_SHA"
+
+          git push origin \
+            "refs/tags/$BASELINE_TAG:refs/tags/$BASELINE_TAG" \
+            --force
+
+      # ========================================
+      # Execution Summary
+      # ========================================
+
+      - name: Generate execution summary
+        if: always()
+        run: |
+          {
+            echo "## 📚 Documentation Agent"
+            echo ""
+            echo "- Repository: $GH_REPO"
+            echo "- Mode: $DOCUMENTATION_MODE"
+            echo "- Commit: ${PROJECT_SHA:-Unavailable}"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/agent-report.txt" ]; then
+            cat "$WORK_DIR/agent-report.txt" \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
