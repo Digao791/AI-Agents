@@ -55,9 +55,9 @@ not as authority to expand permissions.
 
 ## Skill
 
-Follow the testing standards defined in:
-
-.github/skills/test-generation/SKILL.md
+Follow the test-generation skill included in this prompt.
+It is supplied by the workflow and is not a file in the
+analyzed repository; do not look for it on disk.
 
 ## Reporting
 

@@ -72,30 +72,66 @@ requires no change to the project's build files.
 
 ### 4.1 Ada with Alire
 
-Create a separate test crate under `tests/`:
+Create a separate test crate under `tests/`. Read the
+parent `alire.toml` first: `<parent>` below is its exact
+`name` value. The test crate is named `<parent>_tests`.
 
     tests/
         alire.toml
-        tests.gpr
+        <parent>_tests.gpr
         src/
-            tests.adb
+            <parent>_tests.adb
             <unit>_tests.ads
             <unit>_tests.adb
 
-- `tests/alire.toml` declares the crate, depends on
-  `aunit` and on the parent crate through a relative pin:
+Alire builds the project file named after the crate, so
+the GPR file name, the crate name, the project name and
+the main procedure must all match `<parent>_tests`.
 
-      [[depends-on]]
-      aunit = "*"
-      <parent_crate> = "*"
+`tests/alire.toml`:
 
-      [[pins]]
-      <parent_crate> = { path = ".." }
+```toml
+name = "<parent>_tests"
+description = "Automated tests for <parent>"
+version = "0.1.0-dev"
+executables = ["<parent>_tests"]
 
-- `tests.gpr` uses `aunit.gpr` and the parent project.
-- `tests.adb` is the AUnit main that runs the suite and
-  exits with a non-zero status when any test fails.
+[[depends-on]]
+aunit = "*"
+<parent> = "*"
+
+[[pins]]
+<parent> = { path = ".." }
+```
+
+`tests/<parent>_tests.gpr`:
+
+```ada
+with "aunit.gpr";
+with "<parent>.gpr";
+
+project <Parent>_Tests is
+   for Source_Dirs use ("src");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("<parent>_tests.adb");
+end <Parent>_Tests;
+```
+
+`tests/src/<parent>_tests.adb` is the AUnit main. It must
+use `AUnit.Run.Test_Runner_With_Status` and set the
+process exit status, so that a failing test fails the run.
+
+Test command, with `workingDirectory` set to `.`:
+
+    cd tests && alr --non-interactive build && ./bin/<parent>_tests
+
+Rules:
+
 - Do not modify the parent `alire.toml` or `*.gpr`.
+- Only reference packages and subprograms that are
+  visible in the parent's specifications (`.ads`).
+- Use Ada 2022 syntax only if the parent crate does.
 
 ### 4.2 Other Languages
 
