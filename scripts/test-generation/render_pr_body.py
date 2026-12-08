@@ -22,6 +22,7 @@ def main():
     p.add_argument('--changes', type=Path, required=True)
     p.add_argument('--results', type=Path, default=None)
     p.add_argument('--agent-report', type=Path, default=None)
+    p.add_argument('--repair-attempts', type=int, default=0)
     p.add_argument('--commit', required=True)
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
@@ -46,6 +47,7 @@ def main():
         f'| Framework | {cell(config["framework"])} |',
         f'| Test command | `{cell(config["testCommand"])}` |',
         f'| Test setup created | {"Yes" if config["bootstrapped"] else "No"} |',
+        f'| Repair attempts | {a.repair_attempts} |',
         '',
         '## 📂 Changes',
         '',
@@ -60,6 +62,9 @@ def main():
         '- Production code, build files and CI configuration unchanged.',
         f'- Full test suite executed with `{cell(config["testCommand"])}` and passed.',
     ]
+    if a.repair_attempts:
+        lines.append(f'- Generated tests were fixed by the agent after {a.repair_attempts} failed run(s); '
+                     'the scope was validated again after each fix.')
 
     if results:
         s = results['summary']
