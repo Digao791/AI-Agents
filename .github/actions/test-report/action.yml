@@ -1,0 +1,275 @@
+name: AI-Agents Test Reporter
+description: >-
+  Catalogues the project's existing tests with Copilot CLI, runs the
+  suite, merges the results and publishes an HTML test report as a
+  workflow artifact. Run it after the job has prepared the project's
+  environment.
+
+inputs:
+  copilot-token:
+    description: Copilot CLI token. Defaults to the COPILOT_GITHUB_TOKEN environment variable.
+    required: false
+    default: ''
+  coverage-command:
+    description: Optional command, run after the tests, that writes a Cobertura XML or lcov file.
+    required: false
+    default: ''
+  coverage-file:
+    description: Path of the coverage file, relative to the repository root.
+    required: false
+    default: ''
+  coverage-target:
+    description: Optional coverage goal in percent, shown next to the measured value.
+    required: false
+    default: ''
+  fail-on-test-failure:
+    description: Fail the job when the suite fails. The report is published either way.
+    required: false
+    default: 'false'
+  artifact-name:
+    description: Name of the uploaded artifact.
+    required: false
+    default: test-report
+  retention-days:
+    description: Days GitHub keeps the artifact.
+    required: false
+    default: '30'
+
+outputs:
+  report-dir:
+    description: Folder holding test-report.html and test-report.json.
+    value: ${{ steps.render.outputs.dir }}
+  tests-passed:
+    description: Whether the test command exited with status 0.
+    value: ${{ steps.run.outputs.passed }}
+
+runs:
+  using: composite
+  steps:
+
+    # ========================================
+    # Workspace
+    # ========================================
+
+    - name: Prepare workspace
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        AGENTS_DIR="$(cd "$ACTION_PATH/../../.." && pwd)"
+        WORK_DIR="$RUNNER_TEMP/test-report"
+        mkdir -p "$WORK_DIR/out"
+
+        {
+          echo "AGENTS_DIR=$AGENTS_DIR"
+          echo "WORK_DIR=$WORK_DIR"
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE"
+          echo "PROJECT_SHA=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+        } >> "$GITHUB_ENV"
+
+        cd "$GITHUB_WORKSPACE"
+
+        if ! git diff --quiet HEAD --; then
+          echo "Environment setup modified tracked files:"
+          git diff --stat HEAD --
+          exit 1
+        fi
+
+        # Untracked files left by environment setup (for example ./alire_install)
+        # become a baseline that the agent check ignores.
+        git ls-files --others --exclude-standard --directory -z \
+          | while IFS= read -r -d '' entry; do
+              printf '/%s\n' "$(printf '%s' "$entry" | sed 's/[][*?!#\\]/\\&/g')" \
+                >> .git/info/exclude
+            done
+
+    # ========================================
+    # Copilot CLI (isolated from the project's Node.js)
+    # ========================================
+
+    - name: Install Copilot CLI
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        TOOLS="$RUNNER_TEMP/copilot-cli"
+        mkdir -p "$TOOLS"
+
+        VERSION=$(curl -fsSL https://nodejs.org/dist/index.json \
+          | python3 -c 'import json,sys; print(next(r["version"] for r in json.load(sys.stdin) if r["version"].startswith("v22.")))')
+
+        curl -fsSL "https://nodejs.org/dist/$VERSION/node-$VERSION-linux-x64.tar.xz" \
+          | tar -xJ -C "$TOOLS" --strip-components=1
+
+        PATH="$TOOLS/bin:$PATH" npm install -g --prefix "$TOOLS" @github/copilot
+        echo "COPILOT_BIN=$TOOLS/bin" >> "$GITHUB_ENV"
+
+    # ========================================
+    # Agent: catalogue the tests
+    # ========================================
+
+    - name: Prepare prompt
+      shell: bash
+      run: |
+        python3 "$AGENTS_DIR/scripts/prepare_prompt.py" \
+          --agent test-reporter \
+          --skill test-report \
+          --task-file "$AGENTS_DIR/prompts/test-report.md" \
+          --output "$WORK_DIR/prepared-prompt.md"
+
+    - name: Execute Test Reporter Agent
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        INPUT_COPILOT_TOKEN: ${{ inputs.copilot-token }}
+      run: |
+        set -euo pipefail
+
+        export COPILOT_GITHUB_TOKEN="${INPUT_COPILOT_TOKEN:-${COPILOT_GITHUB_TOKEN:-}}"
+        if [ -z "$COPILOT_GITHUB_TOKEN" ]; then
+          echo "COPILOT_GITHUB_TOKEN is not configured."
+          exit 1
+        fi
+
+        PATH="$COPILOT_BIN:$PATH" copilot \
+          -p "$(cat "$WORK_DIR/prepared-prompt.md")" \
+          --allow-tool='read, write' \
+          --deny-tool='shell' \
+          --deny-tool='url' \
+          --disable-mcp-server github-mcp-server \
+          --no-ask-user \
+          | tee "$WORK_DIR/agent-report.txt"
+
+    - name: Validate agent scope and catalog
+      id: catalog
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$PROJECT_DIR"
+
+        # The agent may only create .ai-agents/test-report.json.
+        UNEXPECTED=$(git status --porcelain --untracked-files=all \
+          | grep -v -x '?? .ai-agents/test-report.json' || true)
+        if [ -n "$UNEXPECTED" ]; then
+          echo "The agent changed files outside its scope:"
+          echo "$UNEXPECTED"
+          exit 1
+        fi
+
+        python3 "$AGENTS_DIR/scripts/test-report/read_catalog.py" \
+          --project-dir "$PROJECT_DIR" \
+          --output "$WORK_DIR/catalog.json" \
+          --github-output "$GITHUB_OUTPUT"
+
+    # ========================================
+    # Test run (no credentials)
+    # ========================================
+
+    - name: Run test suite
+      id: run
+      shell: bash
+      env:
+        TEST_COMMAND: ${{ steps.catalog.outputs.testCommand }}
+        TEST_DIR: ${{ steps.catalog.outputs.workingDirectory }}
+        COVERAGE_COMMAND: ${{ inputs.coverage-command }}
+      run: |
+        set -uo pipefail
+
+        run_clean() {
+          (
+            cd "$PROJECT_DIR/$TEST_DIR" || exit 1
+            exec env \
+              -u COPILOT_GITHUB_TOKEN -u INPUT_COPILOT_TOKEN -u GH_TOKEN -u GITHUB_TOKEN \
+              -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY \
+              -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+              bash -c "$1"
+          )
+        }
+
+        echo "Running: $TEST_COMMAND"
+        run_clean "$TEST_COMMAND" 2>&1 | tee "$WORK_DIR/test-output.log"
+        STATUS=${PIPESTATUS[0]}
+        echo "Test command exited with $STATUS."
+
+        if [ "$STATUS" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        if [ -n "$COVERAGE_COMMAND" ]; then
+          echo "Running coverage: $COVERAGE_COMMAND"
+          run_clean "$COVERAGE_COMMAND" 2>&1 | tee "$WORK_DIR/coverage-output.log" \
+            || echo "::warning::Coverage command failed; the report will show no coverage."
+        fi
+        exit 0
+
+    # ========================================
+    # Report
+    # ========================================
+
+    - name: Build and render report
+      id: render
+      shell: bash
+      env:
+        REPORTS: ${{ steps.catalog.outputs.reports }}
+        PASSED: ${{ steps.run.outputs.passed }}
+        COVERAGE_FILE: ${{ inputs.coverage-file }}
+        COVERAGE_TARGET: ${{ inputs.coverage-target }}
+      run: |
+        set -euo pipefail
+        S="$AGENTS_DIR/scripts/test-report"
+        OUT="$WORK_DIR/out"
+
+        ARGS=(--log "$WORK_DIR/test-output.log" --output "$WORK_DIR/results.json")
+        if [ -n "$REPORTS" ]; then ARGS+=(--reports "$PROJECT_DIR/$REPORTS"); fi
+        python3 "$S/collect_results.py" "${ARGS[@]}"
+
+        ARGS=(--catalog "$WORK_DIR/catalog.json" --results "$WORK_DIR/results.json"
+              --project-name "${GITHUB_REPOSITORY#*/}" --commit "$PROJECT_SHA"
+              --ref "${GITHUB_REF_NAME:-}" --output "$OUT/test-report.json")
+        if [ -n "$COVERAGE_FILE" ]; then ARGS+=(--coverage "$PROJECT_DIR/$COVERAGE_FILE"); fi
+        if [ -n "$COVERAGE_TARGET" ]; then ARGS+=(--coverage-target "$COVERAGE_TARGET"); fi
+        if [ "$PASSED" != "true" ]; then ARGS+=(--run-failed); fi
+        python3 "$S/build_report.py" "${ARGS[@]}"
+
+        python3 "$S/render_report.py" \
+          --report "$OUT/test-report.json" \
+          --output "$OUT/test-report.html" \
+          --summary "$WORK_DIR/summary.md"
+
+        cp "$WORK_DIR/test-output.log" "$OUT/test-output.log"
+        echo "dir=$OUT" >> "$GITHUB_OUTPUT"
+
+    - name: Upload report
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: ${{ steps.render.outputs.dir }}
+        retention-days: ${{ inputs.retention-days }}
+
+    - name: Execution summary
+      if: always()
+      shell: bash
+      run: |
+        {
+          echo "## 📋 Test Reporter Agent"
+          echo ""
+          echo "- Repository: $GITHUB_REPOSITORY"
+          echo "- Commit: ${PROJECT_SHA:-Unavailable}"
+          echo ""
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/summary.md" ]; then
+          cat "$WORK_DIR/summary.md" >> "$GITHUB_STEP_SUMMARY"
+        elif [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/agent-report.txt" ]; then
+          cat "$WORK_DIR/agent-report.txt" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Enforce test result
+      if: inputs.fail-on-test-failure == 'true' && steps.run.outputs.passed != 'true'
+      shell: bash
+      run: |
+        echo "Test suite failed. The report was published as the '${{ inputs.artifact-name }}' artifact."
+        exit 1
