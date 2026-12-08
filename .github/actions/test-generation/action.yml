@@ -13,6 +13,10 @@ inputs:
     description: Token used only to publish the pull request.
     required: false
     default: ${{ github.token }}
+  repair-attempts:
+    description: Times the agent may fix generated tests after a failed run (0 to 2).
+    required: false
+    default: '2'
   base-branch:
     description: Pull request target branch.
     required: false
@@ -21,7 +25,7 @@ inputs:
 outputs:
   changed:
     description: Whether tests were generated.
-    value: ${{ steps.validate.outputs.changed }}
+    value: ${{ steps.result.outputs.publish == 'true' }}
   pull-request:
     description: URL of the created pull request.
     value: ${{ steps.publish.outputs.url }}
@@ -211,70 +215,101 @@ runs:
 
         echo "changed=true" >> "$GITHUB_OUTPUT"
 
-        # Snapshot the validated files: the test run must not alter what gets published.
-        cd "$PROJECT_DIR"
-        python3 -c 'import json,sys; print("\0".join(c["path"] for c in json.load(open(sys.argv[1]))["changes"]), end="")' \
-          "$WORK_DIR/changes.json" > "$WORK_DIR/files.list"
-        mkdir -p "$WORK_DIR/snapshot"
-        xargs -0 -a "$WORK_DIR/files.list" cp --parents -t "$WORK_DIR/snapshot" --
+        # Snapshot the validated files: test runs must not alter what gets published.
+        bash "$AGENTS_DIR/scripts/test-generation/workspace.sh" snapshot
+        echo "REPAIR_ATTEMPTS=0" >> "$GITHUB_ENV"
 
     # ========================================
-    # Test Execution
+    # Test Execution and Repair
     # ========================================
+    # Each run uses no credentials. When a run fails, the agent
+    # receives the build and test output and may fix only the
+    # generated tests. Validation runs again after every repair.
 
-    - name: Run test suite
+    - name: Run test suite (attempt 1)
+      id: run1
       if: steps.validate.outputs.changed == 'true'
       shell: bash
       env:
         TEST_COMMAND: ${{ steps.declaration.outputs.testCommand }}
         TEST_DIR: ${{ steps.declaration.outputs.workingDirectory }}
         REPORTS: ${{ steps.declaration.outputs.reports }}
-      run: |
-        set -uo pipefail
+      run: bash "$AGENTS_DIR/scripts/test-generation/run_tests.sh" 1
 
-        cd "$PROJECT_DIR/$TEST_DIR"
-        echo "Running: $TEST_COMMAND"
-
-        # Generated code runs without any credential.
-        env -u COPILOT_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u INPUT_COPILOT_TOKEN \
-          bash -c "$TEST_COMMAND" 2>&1 | tee "$WORK_DIR/test-output.log"
-        STATUS=${PIPESTATUS[0]}
-
-        if [ -n "$REPORTS" ] && [ -d "$PROJECT_DIR/$REPORTS" ]; then
-          python3 "$AGENTS_DIR/scripts/collect_test_results.py" \
-            --reports "$PROJECT_DIR/$REPORTS" \
-            --output "$WORK_DIR/test-results.json" || true
-        fi
-
-        if [ "$STATUS" -ne 0 ]; then
-          echo "Test suite failed with status $STATUS. No pull request will be created."
-          exit 1
-        fi
-
-    - name: Restore validated files
-      if: steps.validate.outputs.changed == 'true'
+    - name: Repair generated tests (attempt 1)
+      id: repair1
+      if: steps.run1.outputs.passed == 'false' && fromJSON(inputs.repair-attempts) >= 1
       shell: bash
+      env:
+        INPUT_COPILOT_TOKEN: ${{ inputs.copilot-token }}
+      run: |
+        export COPILOT_GITHUB_TOKEN="${INPUT_COPILOT_TOKEN:-${COPILOT_GITHUB_TOKEN:-}}"
+        bash "$AGENTS_DIR/scripts/test-generation/repair_tests.sh" 1
+
+    - name: Run test suite (attempt 2)
+      id: run2
+      if: steps.repair1.outcome == 'success'
+      shell: bash
+      env:
+        TEST_COMMAND: ${{ steps.declaration.outputs.testCommand }}
+        TEST_DIR: ${{ steps.declaration.outputs.workingDirectory }}
+        REPORTS: ${{ steps.declaration.outputs.reports }}
+      run: bash "$AGENTS_DIR/scripts/test-generation/run_tests.sh" 2
+
+    - name: Repair generated tests (attempt 2)
+      id: repair2
+      if: steps.run2.outputs.passed == 'false' && fromJSON(inputs.repair-attempts) >= 2
+      shell: bash
+      env:
+        INPUT_COPILOT_TOKEN: ${{ inputs.copilot-token }}
+      run: |
+        export COPILOT_GITHUB_TOKEN="${INPUT_COPILOT_TOKEN:-${COPILOT_GITHUB_TOKEN:-}}"
+        bash "$AGENTS_DIR/scripts/test-generation/repair_tests.sh" 2
+
+    - name: Run test suite (attempt 3)
+      id: run3
+      if: steps.repair2.outcome == 'success'
+      shell: bash
+      env:
+        TEST_COMMAND: ${{ steps.declaration.outputs.testCommand }}
+        TEST_DIR: ${{ steps.declaration.outputs.workingDirectory }}
+        REPORTS: ${{ steps.declaration.outputs.reports }}
+      run: bash "$AGENTS_DIR/scripts/test-generation/run_tests.sh" 3
+
+    - name: Check test result
+      if: steps.validate.outputs.changed == 'true'
+      id: result
+      shell: bash
+      env:
+        PASSED: ${{ steps.run1.outputs.passed == 'true' || steps.run2.outputs.passed == 'true' || steps.run3.outputs.passed == 'true' }}
       run: |
         set -euo pipefail
 
-        cd "$PROJECT_DIR"
-        git reset --hard "$PROJECT_SHA"
-        # No -x: keep ignored paths, including the environment baseline.
-        git clean -fd
-        cp -a "$WORK_DIR/snapshot/." "$PROJECT_DIR/"
+        if [ "$PASSED" != "true" ]; then
+          echo "Test suite failed after $REPAIR_ATTEMPTS repair attempt(s). No pull request will be created."
+          exit 1
+        fi
 
-        cd "$AGENTS_DIR/scripts"
-        python3 validate_changes.py \
+        bash "$AGENTS_DIR/scripts/test-generation/workspace.sh" restore
+
+        python3 "$AGENTS_DIR/scripts/validate_changes.py" \
           --project-dir "$PROJECT_DIR" \
           --baseline "$PROJECT_SHA" \
           --tests-only
+
+        if [ -s "$WORK_DIR/files.list" ]; then
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          echo "All generated tests were removed during repair."
+        fi
 
     # ========================================
     # Pull Request Publication
     # ========================================
 
     - name: Publish tests PR
-      if: steps.validate.outputs.changed == 'true'
+      if: steps.result.outputs.publish == 'true'
       id: publish
       shell: bash
       env:
@@ -288,6 +323,7 @@ runs:
           --changes "$WORK_DIR/changes.json" \
           --results "$WORK_DIR/test-results.json" \
           --agent-report "$WORK_DIR/agent-report.txt" \
+          --repair-attempts "$REPAIR_ATTEMPTS" \
           --commit "$PROJECT_SHA" \
           --output "$WORK_DIR/pr-body.md"
 
