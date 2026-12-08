@@ -40,7 +40,53 @@ Before writing tests, discover from repository evidence:
 Do not assume a stack from a single file. A repository
 may contain helper files from other languages.
 
-## 3. Projects With Existing Tests
+## 3. Test Organization
+
+Organize tests by test type, then by functional area, so
+the folder structure explains what each test verifies:
+
+    <test root>/
+        README.md
+        unit_tests/
+            <area>_tests/
+        integration_tests/
+            <area>_tests/
+        functional_tests/
+            <area>_tests/
+        e2e_tests/
+
+| Folder | Contains |
+| --- | --- |
+| `unit_tests/` | Isolated logic: rules, calculations, validation and error handling. No I/O, network, database or clock. |
+| `integration_tests/` | Components working with real dependencies: database, filesystem, HTTP, serialization, transactions. |
+| `functional_tests/` | One feature's behavior through its public entry points, checked against expected results. |
+| `e2e_tests/` | Complete user journeys through the running application. |
+
+- `<area>` is the production module, package or feature
+  under test, in the project's naming style, for example
+  `config_tests/`, `controllers_tests/`, `search_tests/`.
+- Create only the type folders that receive tests.
+  Do not create empty folders.
+- Start every test file with a short comment stating
+  what it covers.
+- When bootstrapping, create `<test root>/README.md`
+  explaining the layout, each folder's purpose and the
+  command that runs the tests.
+
+The test root depends on the language:
+
+| Language | Test root | Notes |
+| --- | --- | --- |
+| Ada (Alire) | `tests/src/` | The test crate's GPR uses `src/**`. |
+| Python | `tests/` | With `unittest`, add `__init__.py` to every folder so discovery finds them. |
+| Java/Kotlin | `src/test/java/<base package>/` | Folders are packages, for example `com.example.unit_tests.config_tests`. Test through public APIs. |
+| JavaScript/TypeScript | `__tests__/` or `tests/` | Keep the runner's file suffix, for example `.test.ts`. |
+
+When the project already organizes its tests differently,
+follow the existing organization instead. Never move or
+rename existing test files.
+
+## 4. Projects With Existing Tests
 
 Follow the existing setup exactly:
 
@@ -55,22 +101,25 @@ content: new imports, new test functions or methods,
 new nested classes. Do not edit or reorder existing lines.
 
 When no suitable file exists, create a new one next to
-similar tests.
+similar tests, or in the matching type and area folder
+from section 3.
 
-## 4. Projects Without Tests
+## 5. Projects Without Tests
 
 Bootstrap the standard, idiomatic setup for the language
 without modifying existing files. Prefer a framework that
 requires no change to the project's build files.
 
-| Language | Location | Framework |
+| Language | Setup | Framework |
 | --- | --- | --- |
-| Java (Maven/Gradle) | `src/test/java/` mirroring the main package | JUnit 5 when declared; otherwise report as deferred |
+| Java (Maven/Gradle) | `src/test/java/` | JUnit 5 when declared; otherwise report as deferred |
 | Ada (Alire) | `tests/` as a separate Alire crate | AUnit |
 | Python | `tests/` | pytest when declared; otherwise `unittest` |
-| JavaScript/TypeScript | next to sources or `__tests__/` | the declared runner; otherwise report as deferred |
+| JavaScript/TypeScript | `__tests__/` or `tests/` | the declared runner; otherwise report as deferred |
 
-### 4.1 Ada with Alire
+Lay out the tests as described in section 3.
+
+### 5.1 Ada with Alire
 
 Create a separate test crate under `tests/`. Read the
 parent `alire.toml` first: `<parent>` below is its exact
@@ -79,10 +128,18 @@ parent `alire.toml` first: `<parent>` below is its exact
     tests/
         alire.toml
         <parent>_tests.gpr
+        README.md
         src/
             <parent>_tests.adb
-            <unit>_tests.ads
-            <unit>_tests.adb
+            <parent>_suite.ads
+            <parent>_suite.adb
+            unit_tests/
+                <unit>_tests/
+                    <unit>_tests.ads
+                    <unit>_tests.adb
+            integration_tests/
+                <area>_tests/
+                    ...
 
 Alire builds the project file named after the crate, so
 the GPR file name, the crate name, the project name and
@@ -111,16 +168,117 @@ with "aunit.gpr";
 with "<parent>.gpr";
 
 project <Parent>_Tests is
-   for Source_Dirs use ("src");
+   for Source_Dirs use ("src/**");
    for Object_Dir use "obj";
    for Exec_Dir use "bin";
    for Main use ("<parent>_tests.adb");
 end <Parent>_Tests;
 ```
 
-`tests/src/<parent>_tests.adb` is the AUnit main. It must
-use `AUnit.Run.Test_Runner_With_Status` and set the
-process exit status, so that a failing test fails the run.
+Use the following AUnit templates. In AUnit,
+`Test_Runner_With_Status` is a generic function declared
+inside `AUnit.Run`; it is not a child unit. Never write
+`with AUnit.Run.Test_Runner_With_Status;`.
+
+`tests/src/<parent>_tests.adb`, the main procedure. It sets
+the exit status so that a failing test fails the run:
+
+```ada
+with Ada.Command_Line;
+with AUnit;
+with AUnit.Reporter.Text;
+with AUnit.Run;
+with <Parent>_Suite;
+
+procedure <Parent>_Tests is
+   function Run is new AUnit.Run.Test_Runner_With_Status
+     (<Parent>_Suite.Suite);
+
+   Reporter : AUnit.Reporter.Text.Text_Reporter;
+   use type AUnit.Status;
+begin
+   if Run (Reporter) = AUnit.Success then
+      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Success);
+   else
+      Ada.Command_Line.Set_Exit_Status (Ada.Command_Line.Failure);
+   end if;
+end <Parent>_Tests;
+```
+
+`tests/src/<parent>_suite.ads` and `.adb`, which register
+every test case:
+
+```ada
+with AUnit.Test_Suites;
+
+package <Parent>_Suite is
+   function Suite return AUnit.Test_Suites.Access_Test_Suite;
+end <Parent>_Suite;
+```
+
+```ada
+with AUnit.Simple_Test_Cases; use AUnit.Simple_Test_Cases;
+with AUnit.Test_Suites;       use AUnit.Test_Suites;
+with <Unit>_Tests;
+
+package body <Parent>_Suite is
+
+   function Suite return Access_Test_Suite is
+      Result : constant Access_Test_Suite := new Test_Suite;
+   begin
+      Result.Add_Test (Test_Case_Access'(new <Unit>_Tests.Test));
+      return Result;
+   end Suite;
+
+end <Parent>_Suite;
+```
+
+`tests/src/<unit>_tests.ads` and `.adb`, one test case
+per production package:
+
+```ada
+with AUnit;
+with AUnit.Test_Cases;
+
+package <Unit>_Tests is
+
+   type Test is new AUnit.Test_Cases.Test_Case with null record;
+
+   overriding procedure Register_Tests (T : in out Test);
+
+   overriding function Name (T : Test) return AUnit.Message_String;
+
+end <Unit>_Tests;
+```
+
+```ada
+with AUnit.Assertions; use AUnit.Assertions;
+with <Unit>;
+
+package body <Unit>_Tests is
+
+   procedure Test_Example
+     (T : in out AUnit.Test_Cases.Test_Case'Class)
+   is
+      pragma Unreferenced (T);
+   begin
+      Assert (<condition>, "<failure message>");
+   end Test_Example;
+
+   overriding procedure Register_Tests (T : in out Test) is
+      use AUnit.Test_Cases.Registration;
+   begin
+      Register_Routine (T, Test_Example'Access, "<scenario>");
+   end Register_Tests;
+
+   overriding function Name (T : Test) return AUnit.Message_String is
+      pragma Unreferenced (T);
+   begin
+      return AUnit.Format ("<Unit>");
+   end Name;
+
+end <Unit>_Tests;
+```
 
 Test command, with `workingDirectory` set to `.`:
 
@@ -128,12 +286,15 @@ Test command, with `workingDirectory` set to `.`:
 
 Rules:
 
+- `Source_Dirs` must be `("src/**")` so every type and
+  area subfolder is compiled.
+- Ada unit names must be unique across all subfolders.
 - Do not modify the parent `alire.toml` or `*.gpr`.
 - Only reference packages and subprograms that are
   visible in the parent's specifications (`.ads`).
 - Use Ada 2022 syntax only if the parent crate does.
 
-### 4.2 Other Languages
+### 5.2 Other Languages
 
 Apply the same principle: a self-contained, standard
 test layout that the language's usual tooling discovers.
@@ -142,7 +303,7 @@ When a scenario requires a dependency or a change to an
 existing build file, do not implement it. Report it as
 deferred, with the exact change a maintainer should make.
 
-## 5. Test Selection
+## 6. Test Selection
 
 Prioritize:
 
@@ -165,7 +326,7 @@ Use integration tests only when the required services
 are available in the execution environment, as shown by
 existing tests or CI configuration.
 
-## 6. Correctness Without Execution
+## 7. Correctness Without Execution
 
 You cannot run commands. Compensate by verifying:
 
@@ -181,7 +342,7 @@ You cannot run commands. Compensate by verifying:
 When you cannot establish an expected value with
 certainty, do not write that test.
 
-## 7. Execution Declaration
+## 8. Execution Declaration
 
 Before finishing, create the file
 `.ai-agents/test-generation.json` at the repository root:
@@ -212,7 +373,7 @@ Before finishing, create the file
 If no tests were added, set `createdFiles` and
 `updatedFiles` to empty lists.
 
-## 8. Final Report
+## 9. Final Report
 
 Provide a concise report containing:
 
@@ -228,7 +389,7 @@ If no meaningful tests are required, report:
 
 "No test changes required."
 
-## 9. Language
+## 10. Language
 
 Write test names and comments following the language
 already used in the project's tests. Otherwise use English.

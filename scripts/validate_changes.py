@@ -27,6 +27,7 @@ def matches(path, pattern):
 # Language-agnostic locations and names used by test files.
 TEST_PATTERNS = [
     '**/test/**', '**/tests/**', '**/__tests__/**', '**/spec/**',
+    '**/*_tests/**',
     '**/*Test.*', '**/*Tests.*', '**/*_test.*', '**/test_*.*',
     '**/*.test.*', '**/*.spec.*',
 ]

@@ -20,7 +20,8 @@ Follow:
 3. Inspect production code and identify untested behavior.
 4. Analyze the supplied change report, if available.
 5. Select the highest-value scenarios and test levels.
-6. Append tests to existing test files or create new ones.
+6. Append tests to existing test files or create new ones,
+   organized by test type and area as defined in the skill.
 7. Bootstrap a standard test setup if the project has none.
 8. Verify references, imports and expected values.
 9. Write the execution declaration.
