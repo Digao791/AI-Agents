@@ -1,0 +1,324 @@
+name: AI-Agents Test Generator
+description: >-
+  Discovers the project's test stack, generates missing tests with
+  Copilot CLI, runs the full suite and opens a pull request.
+  Run it after the job has prepared the project's environment.
+
+inputs:
+  copilot-token:
+    description: Copilot CLI token. Defaults to the COPILOT_GITHUB_TOKEN environment variable.
+    required: false
+    default: ''
+  github-token:
+    description: Token used only to publish the pull request.
+    required: false
+    default: ${{ github.token }}
+  base-branch:
+    description: Pull request target branch.
+    required: false
+    default: ${{ github.event.repository.default_branch }}
+
+outputs:
+  changed:
+    description: Whether tests were generated.
+    value: ${{ steps.validate.outputs.changed }}
+  pull-request:
+    description: URL of the created pull request.
+    value: ${{ steps.publish.outputs.url }}
+
+runs:
+  using: composite
+  steps:
+
+    # ========================================
+    # Workspace
+    # ========================================
+
+    - name: Prepare workspace
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+
+        AGENTS_DIR="$(cd "$ACTION_PATH/../../.." && pwd)"
+        WORK_DIR="$RUNNER_TEMP/test-generation"
+        mkdir -p "$WORK_DIR"
+
+        {
+          echo "AGENTS_DIR=$AGENTS_DIR"
+          echo "WORK_DIR=$WORK_DIR"
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE"
+          echo "PROJECT_SHA=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)"
+          echo "TESTS_BRANCH=automation/tests"
+        } >> "$GITHUB_ENV"
+
+        if [ -n "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ]; then
+          echo "Repository must be clean before test generation."
+          exit 1
+        fi
+
+    - name: Check pending tests PR
+      id: pending
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        BASE_BRANCH: ${{ inputs.base-branch }}
+      run: |
+        set -euo pipefail
+
+        NUMBER=$(gh pr list \
+          --repo "$GITHUB_REPOSITORY" \
+          --head "$TESTS_BRANCH" \
+          --base "$BASE_BRANCH" \
+          --state open \
+          --json number \
+          --jq '.[0].number // empty')
+
+        if [ -n "$NUMBER" ]; then
+          echo "Tests PR #$NUMBER is pending. Skipping."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    # ========================================
+    # Copilot CLI (isolated from the project's Node.js)
+    # ========================================
+
+    - name: Install Copilot CLI
+      if: steps.pending.outputs.skip == 'false'
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        TOOLS="$RUNNER_TEMP/copilot-cli"
+        mkdir -p "$TOOLS"
+
+        VERSION=$(curl -fsSL https://nodejs.org/dist/index.json \
+          | python3 -c 'import json,sys; print(next(r["version"] for r in json.load(sys.stdin) if r["version"].startswith("v22.")))')
+
+        curl -fsSL "https://nodejs.org/dist/$VERSION/node-$VERSION-linux-x64.tar.xz" \
+          | tar -xJ -C "$TOOLS" --strip-components=1
+
+        PATH="$TOOLS/bin:$PATH" npm install -g --prefix "$TOOLS" @github/copilot
+        PATH="$TOOLS/bin:$PATH" copilot --version
+
+        # Not added to GITHUB_PATH: the project's own Node.js stays untouched.
+        echo "COPILOT_BIN=$TOOLS/bin" >> "$GITHUB_ENV"
+
+    # ========================================
+    # Agent Execution
+    # ========================================
+
+    - name: Prepare prompt
+      if: steps.pending.outputs.skip == 'false'
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        python3 "$AGENTS_DIR/scripts/prepare_prompt.py" \
+          --agent test-generator \
+          --skill test-generation \
+          --task-file "$AGENTS_DIR/prompts/test-generation.md" \
+          --output "$WORK_DIR/prepared-prompt.md"
+
+    - name: Execute Test Generator Agent
+      if: steps.pending.outputs.skip == 'false'
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        INPUT_COPILOT_TOKEN: ${{ inputs.copilot-token }}
+      run: |
+        set -euo pipefail
+
+        export COPILOT_GITHUB_TOKEN="${INPUT_COPILOT_TOKEN:-${COPILOT_GITHUB_TOKEN:-}}"
+        if [ -z "$COPILOT_GITHUB_TOKEN" ]; then
+          echo "COPILOT_GITHUB_TOKEN is not configured."
+          exit 1
+        fi
+
+        PATH="$COPILOT_BIN:$PATH" copilot \
+          -p "$(cat "$WORK_DIR/prepared-prompt.md")" \
+          --allow-tool='read, write' \
+          --deny-tool='shell' \
+          --deny-tool='url' \
+          --disable-mcp-server github-mcp-server \
+          --no-ask-user \
+          | tee "$WORK_DIR/agent-report.txt"
+
+    # ========================================
+    # Validation
+    # ========================================
+
+    - name: Read execution declaration
+      if: steps.pending.outputs.skip == 'false'
+      id: declaration
+      shell: bash
+      run: |
+        python3 "$AGENTS_DIR/scripts/test-generation/read_declaration.py" \
+          --project-dir "$PROJECT_DIR" \
+          --output "$WORK_DIR/declaration.json" \
+          --github-output "$GITHUB_OUTPUT"
+
+    - name: Validate test scope
+      if: steps.pending.outputs.skip == 'false'
+      id: validate
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        cd "$AGENTS_DIR/scripts"
+
+        python3 validate_changes.py \
+          --project-dir "$PROJECT_DIR" \
+          --baseline "$PROJECT_SHA" \
+          --tests-only
+
+        python3 collect_changes.py \
+          --project-dir "$PROJECT_DIR" \
+          --baseline "$PROJECT_SHA" \
+          --output "$WORK_DIR/changes.json"
+
+        COUNT=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["changes"]))' "$WORK_DIR/changes.json")
+
+        if [ "$COUNT" = "0" ]; then
+          echo "changed=false" >> "$GITHUB_OUTPUT"
+          echo "No test changes required."
+          exit 0
+        fi
+
+        echo "changed=true" >> "$GITHUB_OUTPUT"
+
+        # Snapshot the validated files: the test run must not alter what gets published.
+        cd "$PROJECT_DIR"
+        python3 -c 'import json,sys; print("\0".join(c["path"] for c in json.load(open(sys.argv[1]))["changes"]), end="")' \
+          "$WORK_DIR/changes.json" > "$WORK_DIR/files.list"
+        mkdir -p "$WORK_DIR/snapshot"
+        xargs -0 -a "$WORK_DIR/files.list" cp --parents -t "$WORK_DIR/snapshot" --
+
+    # ========================================
+    # Test Execution
+    # ========================================
+
+    - name: Run test suite
+      if: steps.validate.outputs.changed == 'true'
+      shell: bash
+      env:
+        TEST_COMMAND: ${{ steps.declaration.outputs.testCommand }}
+        TEST_DIR: ${{ steps.declaration.outputs.workingDirectory }}
+        REPORTS: ${{ steps.declaration.outputs.reports }}
+      run: |
+        set -uo pipefail
+
+        cd "$PROJECT_DIR/$TEST_DIR"
+        echo "Running: $TEST_COMMAND"
+
+        # Generated code runs without any credential.
+        env -u COPILOT_GITHUB_TOKEN -u GH_TOKEN -u GITHUB_TOKEN -u INPUT_COPILOT_TOKEN \
+          bash -c "$TEST_COMMAND" 2>&1 | tee "$WORK_DIR/test-output.log"
+        STATUS=${PIPESTATUS[0]}
+
+        if [ -n "$REPORTS" ] && [ -d "$PROJECT_DIR/$REPORTS" ]; then
+          python3 "$AGENTS_DIR/scripts/collect_test_results.py" \
+            --reports "$PROJECT_DIR/$REPORTS" \
+            --output "$WORK_DIR/test-results.json" || true
+        fi
+
+        if [ "$STATUS" -ne 0 ]; then
+          echo "Test suite failed with status $STATUS. No pull request will be created."
+          exit 1
+        fi
+
+    - name: Restore validated files
+      if: steps.validate.outputs.changed == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        cd "$PROJECT_DIR"
+        git reset --hard "$PROJECT_SHA"
+        git clean -fdx
+        cp -a "$WORK_DIR/snapshot/." "$PROJECT_DIR/"
+
+        cd "$AGENTS_DIR/scripts"
+        python3 validate_changes.py \
+          --project-dir "$PROJECT_DIR" \
+          --baseline "$PROJECT_SHA" \
+          --tests-only
+
+    # ========================================
+    # Pull Request Publication
+    # ========================================
+
+    - name: Publish tests PR
+      if: steps.validate.outputs.changed == 'true'
+      id: publish
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        BASE_BRANCH: ${{ inputs.base-branch }}
+      run: |
+        set -euo pipefail
+
+        python3 "$AGENTS_DIR/scripts/test-generation/render_pr_body.py" \
+          --declaration "$WORK_DIR/declaration.json" \
+          --changes "$WORK_DIR/changes.json" \
+          --results "$WORK_DIR/test-results.json" \
+          --agent-report "$WORK_DIR/agent-report.txt" \
+          --commit "$PROJECT_SHA" \
+          --output "$WORK_DIR/pr-body.md"
+
+        cd "$PROJECT_DIR"
+        gh auth setup-git
+
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+        git switch -c "$TESTS_BRANCH"
+        xargs -0 -a "$WORK_DIR/files.list" git add --
+        git commit -m "test: add generated tests"
+        git push --force-with-lease origin "$TESTS_BRANCH"
+
+        URL=$(gh pr create \
+          --base "$BASE_BRANCH" \
+          --head "$TESTS_BRANCH" \
+          --title "test: add generated tests" \
+          --body-file "$WORK_DIR/pr-body.md")
+
+        echo "url=$URL" >> "$GITHUB_OUTPUT"
+        echo "Pull request: $URL"
+
+    # ========================================
+    # Execution Summary
+    # ========================================
+
+    - name: Generate execution summary
+      if: always()
+      shell: bash
+      run: |
+        {
+          echo "## 🧪 Test Generator Agent"
+          echo ""
+          echo "- Repository: $GITHUB_REPOSITORY"
+          echo "- Commit: ${PROJECT_SHA:-Unavailable}"
+          echo ""
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/pr-body.md" ]; then
+          cat "$WORK_DIR/pr-body.md" >> "$GITHUB_STEP_SUMMARY"
+        elif [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/agent-report.txt" ]; then
+          cat "$WORK_DIR/agent-report.txt" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        if [ -n "${WORK_DIR:-}" ] && [ -f "$WORK_DIR/test-output.log" ]; then
+          {
+            echo ""
+            echo "<details><summary>Test output (last 200 lines)</summary>"
+            echo ""
+            echo '```text'
+            tail -n 200 "$WORK_DIR/test-output.log"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
