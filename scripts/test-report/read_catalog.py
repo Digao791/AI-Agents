@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import shutil
 
 CATALOG = Path('.ai-agents/test-report.json')
@@ -118,12 +119,21 @@ def main():
         if len(gaps) > 20:
             raise ValueError('At most 20 gaps')
 
+        command = text(data, 'testCommand')
+        workdir = relative(root, text(data, 'workingDirectory', required=False) or '.', 'workingDirectory')
+        # testCommand runs inside workingDirectory. Agents often repeat the
+        # directory as "cd <dir> && ...", which then fails; drop that prefix.
+        m = re.match(r'^\s*cd\s+(\S+)\s*&&\s*(.+)$', command)
+        if m and workdir != '.' and relative(root, m.group(1), 'testCommand') == workdir:
+            warnings.append(f'Removed "cd {m.group(1)} &&" from testCommand: it already runs in {workdir}')
+            command = m.group(2).strip()
+
         catalog = {
             'language': text(data, 'language'),
             'framework': text(data, 'framework'),
             'buildTool': text(data, 'buildTool', required=False),
-            'testCommand': text(data, 'testCommand'),
-            'workingDirectory': relative(root, text(data, 'workingDirectory', required=False) or '.', 'workingDirectory'),
+            'testCommand': command,
+            'workingDirectory': workdir,
             'reports': relative(root, text(data, 'reports', required=False), 'reports'),
             'modules': modules,
             'tests': tests,

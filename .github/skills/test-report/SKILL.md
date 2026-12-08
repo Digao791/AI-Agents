@@ -153,6 +153,8 @@ Rules:
 
 - `workingDirectory` and `reports` are relative to the
   repository root. `reports` may be a file or a folder.
+- The workflow runs `testCommand` from inside
+  `workingDirectory`. Do not start it with `cd`.
 - Write every human-readable field in English.
 - Single-line strings everywhere except `detail`.
 - Every module id used in a test must exist in `modules`.

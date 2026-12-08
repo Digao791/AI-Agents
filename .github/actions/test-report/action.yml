@@ -178,6 +178,8 @@ runs:
         TEST_DIR: ${{ steps.catalog.outputs.workingDirectory }}
         COVERAGE_COMMAND: ${{ inputs.coverage-command }}
       run: |
+        # No -e: a failing suite must still produce a report.
+        set +e
         set -uo pipefail
 
         run_clean() {
