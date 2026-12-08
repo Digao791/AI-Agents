@@ -288,6 +288,13 @@ Rules:
 
 - `Source_Dirs` must be `("src/**")` so every type and
   area subfolder is compiled.
+- Operators of a type are not visible through `with`
+  alone. For every type compared or combined with an
+  operator (`=`, `/=`, `<`, `+`, ...) in a test, add
+  `use type <Package>.<Type>;` in the test body, for
+  example `use type Grid.Tile;` and `use type Grid.Position;`.
+  Record and array types declared in other packages need
+  this too. `use <Package>;` is also acceptable.
 - Ada unit names must be unique across all subfolders.
 - Do not modify the parent `alire.toml` or `*.gpr`.
 - Only reference packages and subprograms that are
@@ -332,7 +339,8 @@ You cannot run commands. Compensate by verifying:
 
 - Every referenced class, function, type, package and
   signature exists in the repository.
-- Imports and visibility rules are correct.
+- Imports and visibility rules are correct, including
+  operator visibility (for example `use type` in Ada).
 - Expected values are derived from the source code,
   not guessed.
 - Tests do not depend on execution order, current time,
