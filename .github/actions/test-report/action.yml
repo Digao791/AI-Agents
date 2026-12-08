@@ -37,8 +37,11 @@ inputs:
 
 outputs:
   report-dir:
-    description: Folder holding test-report.html and test-report.json.
+    description: Folder holding test-report.html, test-report.json and the test log.
     value: ${{ steps.render.outputs.dir }}
+  pages-dir:
+    description: Folder ready for GitHub Pages (index.html and test-report.json, no log).
+    value: ${{ steps.render.outputs.pages }}
   tests-passed:
     description: Whether the test command exited with status 0.
     value: ${{ steps.run.outputs.passed }}
@@ -242,6 +245,13 @@ runs:
 
         cp "$WORK_DIR/test-output.log" "$OUT/test-output.log"
         echo "dir=$OUT" >> "$GITHUB_OUTPUT"
+
+        # Site for GitHub Pages: the page and its data only, never the raw log.
+        PAGES="$WORK_DIR/pages"
+        mkdir -p "$PAGES"
+        cp "$OUT/test-report.html" "$PAGES/index.html"
+        cp "$OUT/test-report.json" "$PAGES/test-report.json"
+        echo "pages=$PAGES" >> "$GITHUB_OUTPUT"
 
     - name: Upload report
       uses: actions/upload-artifact@v4
