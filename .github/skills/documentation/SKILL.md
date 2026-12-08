@@ -273,6 +273,7 @@ Use when appropriate:
 - Markdown tables.
 - Syntax-highlighted code snippets.
 - Mermaid diagrams.
+- GitHub-compatible mathematical expressions.
 - GitHub Markdown alerts.
 - Existing application screenshots.
 - Relative links to source files.
@@ -352,6 +353,34 @@ Use GitHub Markdown alerts when appropriate:
 - CAUTION: significant security or operational risks.
 
 Avoid excessive use of alerts.
+
+### 5.6 Mathematical Expressions
+
+Use mathematical notation only when it clarifies an
+algorithm, model or metric implemented in the project.
+Every formula must match the source code.
+
+GitHub renders math only with these delimiters:
+
+- Inline: `$...$`
+- Display: a `` ```math `` fenced block (preferred), or `$$`
+  on its own line before and after the expression.
+
+Example:
+
+````markdown
+```math
+Q(s,a) \leftarrow Q(s,a) + \alpha \left[ R + \gamma \max_{a'} Q(s',a') - Q(s,a) \right]
+```
+````
+
+Rules:
+
+- Never use `\[ ... \]` or `\( ... \)` delimiters.
+- Never use `latex` or `tex` fences for rendered math.
+- Write each formula exactly once. Do not duplicate blocks.
+- Leave a blank line before and after display math.
+- Explain each symbol and relate it to the code.
 
 ## 6. Documentation Size Management
 
@@ -508,6 +537,7 @@ Before completing the task, verify:
 - Absence of unnecessary duplication.
 - Absence of sensitive information.
 - Compliance with authorized file paths.
+- Mathematical expressions use GitHub-supported delimiters.
 
 Report validation limitations.
 
