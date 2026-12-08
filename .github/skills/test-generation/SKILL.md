@@ -1,20 +1,198 @@
 ---
 name: test-generation
-description: Identify missing software tests and implement focused new tests.
+description: Standards for discovering a project's test stack and implementing missing, deterministic tests that pass in the project's execution environment.
 ---
 
-# Test Generation
+# Software Test Generation
 
-## Procedure
-1. Inspect project structure, production behavior, existing tests, test discovery configuration and supplied changes. Recent changes influence priority but do not limit analysis.
-2. Identify uncovered behavior, failure paths, boundaries and regression risks. Prioritize authentication, data integrity, financial calculations, destructive operations and new behavior.
-3. Choose the lowest adequate test level:
-   - Unit: isolated rules, calculations, validation and error handling.
-   - Integration: database, HTTP contracts, serialization, authentication, transactions, filesystem and component interactions.
-   - End-to-end: critical user journeys crossing application layers.
-4. Combine levels only when they cover distinct risks. Reuse existing fixtures and frameworks; avoid unnecessary mocks and brittle implementation assertions. Tests must be deterministic, independent and discoverable by the existing runner.
-5. Create new files only. If a scenario needs unavailable infrastructure, dependency changes or edits to existing files, report it as deferred rather than bypassing restrictions.
-6. Review the resulting files for scope and meaningful assertions. Do not run commands unless explicitly authorized.
+## 1. Testing Philosophy
 
-## Report
-List analyzed modules, coverage gaps, created files, test levels, scenarios and deferred items. Explain why each selected level is appropriate. State verification as pending unless actual results were provided. If no changes are needed, explain why.
+Generated tests must be:
+
+- Correct.
+- Deterministic.
+- Independent.
+- Readable.
+- Consistent with the project's conventions.
+- Executable in the project's environment without changes.
+
+A test that fails because of the test itself is worse
+than a missing test. Prefer fewer tests you are certain
+will compile and pass.
+
+## 2. Stack Discovery
+
+Before writing tests, discover from repository evidence:
+
+1. Languages and their versions.
+2. Build tool and project descriptor, for example
+   `pom.xml`, `build.gradle`, `alire.toml`, `*.gpr`,
+   `pyproject.toml`, `requirements.txt`, `package.json`,
+   `go.mod` or `Cargo.toml`.
+3. Test frameworks already declared as dependencies.
+4. Test source locations and discovery rules.
+5. Naming conventions for test files, classes and functions.
+6. Existing fixtures, helpers, test data and base classes.
+7. External services the tests rely on, such as databases.
+8. The command developers and CI use to run the tests,
+   for example in CI workflows, README or build scripts.
+
+Do not assume a stack from a single file. A repository
+may contain helper files from other languages.
+
+## 3. Projects With Existing Tests
+
+Follow the existing setup exactly:
+
+- Use the same framework, assertion style and runner.
+- Place tests in the existing test locations.
+- Follow existing naming and structure conventions.
+- Reuse existing fixtures and helpers.
+
+When a test file for the target unit already exists,
+add the new test cases to that file. Only append new
+content: new imports, new test functions or methods,
+new nested classes. Do not edit or reorder existing lines.
+
+When no suitable file exists, create a new one next to
+similar tests.
+
+## 4. Projects Without Tests
+
+Bootstrap the standard, idiomatic setup for the language
+without modifying existing files. Prefer a framework that
+requires no change to the project's build files.
+
+| Language | Location | Framework |
+| --- | --- | --- |
+| Java (Maven/Gradle) | `src/test/java/` mirroring the main package | JUnit 5 when declared; otherwise report as deferred |
+| Ada (Alire) | `tests/` as a separate Alire crate | AUnit |
+| Python | `tests/` | pytest when declared; otherwise `unittest` |
+| JavaScript/TypeScript | next to sources or `__tests__/` | the declared runner; otherwise report as deferred |
+
+### 4.1 Ada with Alire
+
+Create a separate test crate under `tests/`:
+
+    tests/
+        alire.toml
+        tests.gpr
+        src/
+            tests.adb
+            <unit>_tests.ads
+            <unit>_tests.adb
+
+- `tests/alire.toml` declares the crate, depends on
+  `aunit` and on the parent crate through a relative pin:
+
+      [[depends-on]]
+      aunit = "*"
+      <parent_crate> = "*"
+
+      [[pins]]
+      <parent_crate> = { path = ".." }
+
+- `tests.gpr` uses `aunit.gpr` and the parent project.
+- `tests.adb` is the AUnit main that runs the suite and
+  exits with a non-zero status when any test fails.
+- Do not modify the parent `alire.toml` or `*.gpr`.
+
+### 4.2 Other Languages
+
+Apply the same principle: a self-contained, standard
+test layout that the language's usual tooling discovers.
+
+When a scenario requires a dependency or a change to an
+existing build file, do not implement it. Report it as
+deferred, with the exact change a maintainer should make.
+
+## 5. Test Selection
+
+Prioritize:
+
+1. Business rules and calculations.
+2. Validation and error handling.
+3. Data integrity and persistence.
+4. Authentication and authorization.
+5. Destructive or irreversible operations.
+6. Recently changed behavior, when a change report is supplied.
+
+Choose the lowest adequate level:
+
+- Unit: isolated rules, calculations, validation and errors.
+- Integration: database, HTTP contracts, serialization,
+  transactions, filesystem and component interactions.
+- End-to-end: only for critical user journeys, when the
+  project already supports them.
+
+Use integration tests only when the required services
+are available in the execution environment, as shown by
+existing tests or CI configuration.
+
+## 6. Correctness Without Execution
+
+You cannot run commands. Compensate by verifying:
+
+- Every referenced class, function, type, package and
+  signature exists in the repository.
+- Imports and visibility rules are correct.
+- Expected values are derived from the source code,
+  not guessed.
+- Tests do not depend on execution order, current time,
+  randomness, locale, network or shared mutable state.
+- The new files are discovered by the existing runner.
+
+When you cannot establish an expected value with
+certainty, do not write that test.
+
+## 7. Execution Declaration
+
+Before finishing, create the file
+`.ai-agents/test-generation.json` at the repository root:
+
+```json
+{
+  "language": "Java",
+  "buildTool": "Maven",
+  "framework": "JUnit 5",
+  "testCommand": "mvn -B test",
+  "workingDirectory": ".",
+  "reports": "target/surefire-reports",
+  "bootstrapped": false,
+  "createdFiles": ["src/test/java/com/example/FooTest.java"],
+  "updatedFiles": ["src/test/java/com/example/BarTest.java"]
+}
+```
+
+- `testCommand` runs the entire test suite, including
+  existing tests, from `workingDirectory`.
+- Use the command already used by the project or CI.
+- The command must be non-interactive, for example
+  `alr --non-interactive ...` or `mvn -B ...`.
+- `reports` is the JUnit XML directory, or `null` when
+  the framework produces none.
+- The workflow removes this file before validating changes.
+
+If no tests were added, set `createdFiles` and
+`updatedFiles` to empty lists.
+
+## 8. Final Report
+
+Provide a concise report containing:
+
+- Detected stack and how it was identified.
+- Analyzed modules.
+- Coverage gaps found.
+- Created and updated test files, with the scenarios covered.
+- Test level chosen for each scenario and why.
+- Deferred scenarios and the required changes.
+- Verification status: pending, executed by the workflow.
+
+If no meaningful tests are required, report:
+
+"No test changes required."
+
+## 9. Language
+
+Write test names and comments following the language
+already used in the project's tests. Otherwise use English.
