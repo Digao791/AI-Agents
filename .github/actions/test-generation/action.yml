@@ -53,8 +53,29 @@ runs:
           echo "TESTS_BRANCH=automation/tests"
         } >> "$GITHUB_ENV"
 
-        if [ -n "$(git -C "$GITHUB_WORKSPACE" status --porcelain)" ]; then
-          echo "Repository must be clean before test generation."
+        cd "$GITHUB_WORKSPACE"
+
+        # Environment setup must not change tracked files.
+        if ! git diff --quiet HEAD --; then
+          echo "Environment setup modified tracked files:"
+          git diff --stat HEAD --
+          exit 1
+        fi
+
+        # Environment setup may leave untracked files in the workspace
+        # (for example setup-alire installs into ./alire_install).
+        # Record them as a baseline: Git ignores them from now on, so they
+        # are never validated, cleaned or published.
+        git ls-files --others --exclude-standard --directory -z \
+          | while IFS= read -r -d '' entry; do
+              echo "Ignoring environment path: $entry"
+              printf '/%s\n' "$(printf '%s' "$entry" | sed 's/[][*?!#\\]/\\&/g')" \
+                >> .git/info/exclude
+            done
+
+        if [ -n "$(git status --porcelain)" ]; then
+          echo "Could not establish a clean baseline."
+          git status --porcelain
           exit 1
         fi
 
@@ -238,7 +259,8 @@ runs:
 
         cd "$PROJECT_DIR"
         git reset --hard "$PROJECT_SHA"
-        git clean -fdx
+        # No -x: keep ignored paths, including the environment baseline.
+        git clean -fd
         cp -a "$WORK_DIR/snapshot/." "$PROJECT_DIR/"
 
         cd "$AGENTS_DIR/scripts"
